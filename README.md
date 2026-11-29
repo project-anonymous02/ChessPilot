@@ -12,6 +12,12 @@ ChessPilot is an Android companion for Chess.com, with a local Stockfish 19 ARM6
 ## Fair Play
 Do not use engine recommendations during live games against human opponents. That violates Chess.com Fair Play rules and can lead to account sanctions. Use engine assistance only in contexts where it is expressly permitted, such as appropriate training positions, permitted bot/practice modes, or completed-game review.
 
+## Timed training solver
+- The native training workspace includes a timed Stockfish-vs-Stockfish solver for user-supplied FEN positions.
+- A global time budget is allocated adaptively per ply, with a reserve for later positions and a 30-second per-search cap.
+- The session can be paused, resumed, and stopped; each returned move is checked against the current legal-move list before being applied to the local board.
+- This feature does not submit moves to Chess.com. Do not use engine assistance in live games against human opponents.
+
 ## Current limitations
 - DOM fallback analysis cannot recover game-history metadata. Its results may miss castling or en-passant options and are marked as estimates; prefer a complete Chess.com FEN for accurate analysis.
 - Screenshot/vision recognition is not implemented.

@@ -4,25 +4,64 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import com.chesspilot.automation.AutoMoveDelayBudgetManager
+import com.chesspilot.automation.AutoMoveSide
+import com.chesspilot.automation.AutoMoveTurnDetector
+import com.chesspilot.automation.human.HumanEloProfile
+import com.chesspilot.automation.human.HumanMoveSelector
 import com.chesspilot.engine.EngineResult
 import com.chesspilot.engine.StockfishEngine
 import org.json.JSONObject
 
-/** Chess.com browser with read-only DOM recognition and local Stockfish overlay. */
+/** Chess.com browser, board monitor, Stockfish analysis, and optional Auto Move controls. */
 class ChessComActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var status: TextView
     private lateinit var engine: StockfishEngine
+    private lateinit var autoMoveButton: Button
+    private lateinit var sideSpinner: Spinner
+    private lateinit var timeBudgetSpinner: Spinner
+    private lateinit var humanEloSpinner: Spinner
+    private lateinit var humanModeButton: Button
+    private lateinit var budgetStatusView: TextView
+    private val autoMoveHandler = Handler(Looper.getMainLooper())
+    private var autoMoveEnabled = false
+    private var selectedSide = AutoMoveSide.WHITE
+    private var timeBudgetSeconds = 600
+    private var humanModeEnabled = false
+    private var humanEloProfile = HumanEloProfile.ELO_1000
+    private var delayBudgetManager: AutoMoveDelayBudgetManager? = null
+    private var pendingAutoMoveRunnable: Runnable? = null
+    private var pendingAutoMoveStartedAtMs: Long? = null
+    private var pendingAutoMovePlannedDelayMs = 0L
+    private var pendingAutoMoveFen: String? = null
+    private var latestBoardFen: String? = null
+    private var latestBoardPayload: String? = null
+    private var autoMoveScheduleGeneration = 0L
+    private val budgetUiRunnable = object : Runnable {
+        override fun run() {
+            updateBudgetStatus()
+            if (autoMoveEnabled && !isFinishing && !isDestroyed) {
+                autoMoveHandler.postDelayed(this, 1_000L)
+            }
+        }
+    }
     private var lastPositionKey = ""
     private var pendingPositionKey = ""
     private var generation = 0
@@ -32,6 +71,14 @@ class ChessComActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         engine = StockfishEngine(this)
+        val prefs = getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
+        autoMoveEnabled = prefs.getBoolean("auto_move_enabled", false)
+        selectedSide = AutoMoveSide.fromPreference(prefs.getString("auto_move_side", "white"))
+        timeBudgetSeconds = prefs.getInt("auto_move_budget_seconds", 600)
+            .takeIf { seconds -> TIME_BUDGET_OPTIONS.any { it.seconds == seconds } } ?: 600
+        humanModeEnabled = prefs.getBoolean("human_mode_enabled", false)
+        humanEloProfile = HumanEloProfile.fromPreference(prefs.getString("human_mode_elo", "ELO_1000"))
+        delayBudgetManager = if (autoMoveEnabled) newDelayBudgetManager() else null
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -48,11 +95,22 @@ class ChessComActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             setTypeface(null, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        autoMoveButton = Button(this).apply {
+            text = if (autoMoveEnabled) "Auto Move: ON" else "Auto Move: OFF"
+            contentDescription = "Toggle Auto Move"
+            setTextColor(Color.WHITE)
+            backgroundTintList = android.content.res.ColorStateList.valueOf(
+                if (autoMoveEnabled) Color.rgb(25, 135, 84) else Color.rgb(75, 85, 99)
+            )
+            setOnClickListener { setAutoMoveEnabled(!autoMoveEnabled) }
+        }
+        header.addView(autoMoveButton)
         header.addView(Button(this).apply {
             text = "Analisis FEN"
             setOnClickListener { startActivity(Intent(this@ChessComActivity, MainActivity::class.java)) }
         })
         root.addView(header)
+        addAutomationSettings(root, prefs)
 
         status = TextView(this).apply {
             text = "Chess.com • Menunggu papan"
@@ -62,7 +120,7 @@ class ChessComActivity : ComponentActivity() {
         }
         root.addView(status)
         root.addView(TextView(this).apply {
-            text = "PERINGATAN FAIR PLAY: bantuan engine saat pertandingan melawan manusia dapat melanggar aturan Chess.com dan berisiko menyebabkan sanksi akun. Pahami aturan sebelum menggunakan fitur ini."
+            text = "PERINGATAN: Auto Move mengirim langkah engine ke papan secara otomatis. Penggunaan bantuan engine saat bermain dapat melanggar aturan Chess.com dan berisiko menyebabkan sanksi akun. ChessPilot tidak bertanggung jawab atas konsekuensi penggunaan fitur ini; pengguna tetap bertanggung jawab memahami dan mematuhi aturan."
             textSize = 11f
             setTextColor(Color.rgb(255, 213, 138))
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -101,6 +159,11 @@ class ChessComActivity : ComponentActivity() {
                 // A navigation creates a fresh JavaScript document and overlay. Reset
                 // native deduplication so an identical FEN on the new page is analyzed again.
                 generation++
+                cancelPendingAutoMove(countElapsed = true)
+                delayBudgetManager = if (autoMoveEnabled) newDelayBudgetManager() else null
+                updateBudgetStatus()
+                latestBoardFen = null
+                latestBoardPayload = null
                 lastPositionKey = ""
                 pendingPositionKey = ""
                 if (::engine.isInitialized) engine.stop()
@@ -112,6 +175,7 @@ class ChessComActivity : ComponentActivity() {
                 if (host == "chess.com" || host.endsWith(".chess.com")) {
                     status.text = "Chess.com • DOM monitor aktif"
                     view.evaluateJavascript(BOARD_MONITOR_SCRIPT.replace("__CP_TOKEN__", bridgeToken), null)
+                    applyAutomationSettings()
                 }
             }
         }
@@ -139,6 +203,14 @@ class ChessComActivity : ComponentActivity() {
                 if (!isFinishing && !isDestroyed && lastPositionKey.isBlank()) status.text = message
             }
         }
+
+        @JavascriptInterface
+        fun onAutomationStatus(message: String, token: String) {
+            if (token != bridgeToken) return
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) status.text = message
+            }
+        }
     }
 
     private fun handleBoardState(payload: String) {
@@ -146,9 +218,15 @@ class ChessComActivity : ComponentActivity() {
         val fen = data.optString("fen").trim()
         val source = data.optString("source", "DOM")
         val metadataComplete = data.optBoolean("metadataComplete", true)
+        if (fen.isBlank()) return
+        if (pendingAutoMoveFen != null && pendingAutoMoveFen != fen) {
+            cancelPendingAutoMove(countElapsed = true)
+        }
+        latestBoardFen = fen
+        latestBoardPayload = payload
         val fallbackKey = fen + if (metadataComplete) "|complete" else "|incomplete"
         val positionKey = data.optString("key").ifBlank { fallbackKey }
-        if (fen.isBlank() || positionKey == pendingPositionKey ||
+        if (positionKey == pendingPositionKey ||
             (positionKey == lastPositionKey && pendingPositionKey.isBlank())
         ) return
 
@@ -161,7 +239,9 @@ class ChessComActivity : ComponentActivity() {
         } else {
             "Memvalidasi posisi • DOM fallback (metadata riwayat tidak lengkap)…"
         }
-        engine.analyze(fen, depth = 12) { result ->
+        val useHumanProfile = autoMoveEnabled && humanModeEnabled &&
+            humanEloProfile != HumanEloProfile.STOCKFISH
+        val onAnalysis: (EngineResult) -> Unit = { result ->
             runOnUiThread {
                 if (requestId != generation || isFinishing || isDestroyed) return@runOnUiThread
                 pendingPositionKey = ""
@@ -173,7 +253,10 @@ class ChessComActivity : ComponentActivity() {
                     is EngineResult.Success -> {
                         lastPositionKey = positionKey
                         acknowledgeMonitor(positionKey, accepted = true)
-                        val move = result.analysis.bestMoveUci
+                        val move = if (useHumanProfile) {
+                            HumanMoveSelector.select(fen, result.analysis.candidates, humanEloProfile)
+                                ?: result.analysis.bestMoveUci
+                        } else result.analysis.bestMoveUci
                         if (move.length >= 4 && move != "(none)") {
                             val from = JSONObject.quote(move.substring(0, 2))
                             val to = JSONObject.quote(move.substring(2, 4))
@@ -187,11 +270,23 @@ class ChessComActivity : ComponentActivity() {
                                 " → " + move.substring(2, 4) + " • depth " +
                                 (result.analysis.depth?.toString() ?: "—") + " • " +
                                 (result.analysis.score ?: "—")
+                            if (autoMoveEnabled) {
+                                when {
+                                    !metadataComplete -> status.text = "Auto Move dilewati: FEN tidak lengkap; gunakan langkah manual."
+                                    move.length > 4 -> status.text = "Auto Move dilewati: promosi bidak perlu dipilih manual."
+                                    !AutoMoveTurnDetector.shouldEngineMove(fen, selectedSide) -> {
+                                        status.text = "Menunggu giliran ${selectedSide.label.lowercase()} • Auto Move aktif."
+                                    }
+                                    else -> scheduleAutoMove(fen, move)
+                                }
+                            }
                         } else status.text = "Tidak ada langkah legal."
                     }
                 }
             }
         }
+        if (useHumanProfile) engine.analyzeCandidates(fen, onAnalysis)
+        else engine.analyze(fen, depth = 12, callback = onAnalysis)
     }
 
     private fun acknowledgeMonitor(positionKey: String, accepted: Boolean) {
@@ -203,12 +298,278 @@ class ChessComActivity : ComponentActivity() {
         )
     }
 
+    private fun addAutomationSettings(root: LinearLayout, prefs: android.content.SharedPreferences) {
+        sideSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@ChessComActivity,
+                android.R.layout.simple_spinner_item,
+                AutoMoveSide.values().map { it.label }
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(AutoMoveSide.values().indexOf(selectedSide), false)
+        }
+        timeBudgetSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@ChessComActivity,
+                android.R.layout.simple_spinner_item,
+                TIME_BUDGET_OPTIONS.map { it.label }
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(TIME_BUDGET_OPTIONS.indexOfFirst { it.seconds == timeBudgetSeconds }.coerceAtLeast(0), false)
+        }
+        humanEloSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@ChessComActivity,
+                android.R.layout.simple_spinner_item,
+                HumanEloProfile.values().map { it.label }
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(HumanEloProfile.values().indexOf(humanEloProfile), false)
+        }
+        humanModeButton = Button(this).apply {
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                humanModeEnabled = !humanModeEnabled
+                prefs.edit().putBoolean("human_mode_enabled", humanModeEnabled).apply()
+                updateHumanModeButton()
+                if (autoMoveEnabled) reanalyzeLatestPosition()
+            }
+        }
+        updateHumanModeButton()
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(6))
+        }
+        panel.addView(selectorRow("Kamu di bidak mana?", sideSpinner))
+        panel.addView(selectorRow("Total time budget", timeBudgetSpinner))
+        panel.addView(selectorRow("Human Mode Elo", humanEloSpinner))
+        panel.addView(humanModeButton)
+        panel.addView(TextView(this).apply {
+            text = "Preset Elo adalah tingkat kesulitan latihan, bukan rating terkalibrasi. Human Mode aktif saat Auto Move ON."
+            textSize = 10f
+            setTextColor(Color.rgb(155, 170, 185))
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+        })
+        budgetStatusView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.rgb(190, 205, 218))
+            setPadding(dp(4), dp(4), dp(4), dp(6))
+        }
+        panel.addView(budgetStatusView)
+        root.addView(panel)
+        updateBudgetStatus()
+
+        sideSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                val nextSide = AutoMoveSide.values().getOrNull(position) ?: return
+                if (nextSide == selectedSide) return
+                cancelPendingAutoMove(countElapsed = true)
+                selectedSide = nextSide
+                prefs.edit().putString("auto_move_side", nextSide.preferenceValue).apply()
+                applyAutomationSettings()
+                if (autoMoveEnabled) reanalyzeLatestPosition()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        timeBudgetSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                val option = TIME_BUDGET_OPTIONS.getOrNull(position) ?: return
+                if (option.seconds == timeBudgetSeconds) return
+                cancelPendingAutoMove(countElapsed = true)
+                timeBudgetSeconds = option.seconds
+                prefs.edit().putInt("auto_move_budget_seconds", timeBudgetSeconds).apply()
+                delayBudgetManager = if (autoMoveEnabled) newDelayBudgetManager() else null
+                updateBudgetStatus()
+                status.text = "Time budget diubah: ${option.label}."
+                if (autoMoveEnabled) reanalyzeLatestPosition()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        humanEloSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                val profile = HumanEloProfile.values().getOrNull(position) ?: return
+                if (profile == humanEloProfile) return
+                humanEloProfile = profile
+                prefs.edit().putString("human_mode_elo", profile.name).apply()
+                if (autoMoveEnabled && humanModeEnabled) reanalyzeLatestPosition()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+    }
+
+    private fun updateHumanModeButton() {
+        if (!::humanModeButton.isInitialized) return
+        humanModeButton.text = if (humanModeEnabled) {
+            "Human Mode: ON" + if (autoMoveEnabled) " • Aktif" else " • menunggu Auto Move"
+        } else "Human Mode: OFF"
+        humanModeButton.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (humanModeEnabled) Color.rgb(42, 105, 145) else Color.rgb(75, 85, 99)
+        )
+    }
+
+    private fun selectorRow(labelText: String, spinner: Spinner): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = android.view.Gravity.CENTER_VERTICAL
+        addView(TextView(this@ChessComActivity).apply {
+            text = labelText
+            textSize = 12f
+            setTextColor(Color.rgb(220, 228, 236))
+        }, LinearLayout.LayoutParams(dp(132), dp(42)))
+        addView(spinner, LinearLayout.LayoutParams(0, dp(44), 1f))
+    }
+
+    private fun setAutoMoveEnabled(enabled: Boolean) {
+        cancelPendingAutoMove(countElapsed = true)
+        autoMoveEnabled = enabled
+        delayBudgetManager = if (enabled) newDelayBudgetManager() else null
+        autoMoveHandler.removeCallbacks(budgetUiRunnable)
+        if (enabled) autoMoveHandler.post(budgetUiRunnable)
+        updateBudgetStatus()
+        getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
+            .edit().putBoolean("auto_move_enabled", enabled).apply()
+        autoMoveButton.text = if (enabled) "Auto Move: ON" else "Auto Move: OFF"
+        autoMoveButton.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (enabled) Color.rgb(25, 135, 84) else Color.rgb(75, 85, 99)
+        )
+        updateHumanModeButton()
+        status.text = if (enabled) {
+            "Auto Move aktif • menunggu giliran yang dipilih dan time budget."
+        } else {
+            "Auto Move nonaktif • analisis dan panah tetap tersedia"
+        }
+        applyAutomationSettings()
+        if (enabled) reanalyzeLatestPosition()
+    }
+
+    private fun applyAutomationSettings() {
+        if (!::webView.isInitialized) return
+        val side = JSONObject.quote(selectedSide.preferenceValue)
+        webView.evaluateJavascript(
+            "window.ChessPilotAutomation && window.ChessPilotAutomation.setSide($side)", null
+        )
+        webView.evaluateJavascript(
+            "window.ChessPilotAutomation && window.ChessPilotAutomation.setEnabled($autoMoveEnabled)", null
+        )
+    }
+
+    private fun reanalyzeLatestPosition() {
+        val payload = latestBoardPayload ?: return
+        pendingPositionKey = ""
+        lastPositionKey = ""
+        handleBoardState(payload)
+    }
+
+    private fun newDelayBudgetManager() = AutoMoveDelayBudgetManager(timeBudgetSeconds * 1_000L)
+
+    private fun scheduleAutoMove(fen: String, move: String) {
+        cancelPendingAutoMove(countElapsed = true)
+        val manager = delayBudgetManager ?: newDelayBudgetManager().also { delayBudgetManager = it }
+        val delayMs = manager.nextDelayMs(fen, selectedSide)
+
+        val from = move.substring(0, 2)
+        val to = move.substring(2, 4)
+        val startedAt = SystemClock.elapsedRealtime()
+        val scheduleToken = autoMoveScheduleGeneration
+        pendingAutoMoveFen = fen
+        pendingAutoMoveStartedAtMs = startedAt
+        pendingAutoMovePlannedDelayMs = delayMs
+        val runnable = object : Runnable {
+            override fun run() {
+                if (scheduleToken != autoMoveScheduleGeneration) return
+                val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                if (delayMs > 0L && elapsed < delayMs) {
+                    autoMoveHandler.postDelayed(this, delayMs - elapsed)
+                    updateBudgetStatus()
+                    return
+                }
+                if (delayMs > 0L) manager.recordWaitedMs(elapsed)
+                pendingAutoMoveRunnable = null
+                pendingAutoMoveStartedAtMs = null
+                pendingAutoMovePlannedDelayMs = 0L
+                pendingAutoMoveFen = null
+                updateBudgetStatus()
+
+                if (!autoMoveEnabled || isFinishing || isDestroyed) return
+                if (latestBoardFen != fen || !AutoMoveTurnDetector.shouldEngineMove(fen, selectedSide)) {
+                    status.text = "Auto Move dibatalkan: posisi atau giliran sudah berubah."
+                    return
+                }
+
+                manager.recordMoveAttempted()
+                val script = "window.ChessPilotAutomation && window.ChessPilotAutomation.play(" +
+                    JSONObject.quote(fen) + "," + JSONObject.quote(from) + "," +
+                    JSONObject.quote(to) + ",null)"
+                webView.evaluateJavascript(script, null)
+            }
+        }
+        pendingAutoMoveRunnable = runnable
+        status.text = when {
+            manager.isImmediateMode() -> "Auto Move: 0 menit • langkah dijalankan segera setelah Stockfish selesai."
+            manager.isBudgetExhausted() -> "Time budget delay habis • langkah berikutnya diteruskan tanpa penundaan."
+            delayMs == 0L -> "Auto Move siap menjalankan langkah segera."
+            else -> {
+                val remaining = (manager.remainingBudgetMs() - delayMs).coerceAtLeast(0L)
+                "Auto Move menunggu ${formatDelay(delayMs)} • sisa budget setelah langkah ${formatDelay(remaining)}."
+            }
+        }
+        if (delayMs == 0L) autoMoveHandler.post(runnable) else autoMoveHandler.postDelayed(runnable, delayMs)
+        updateBudgetStatus()
+    }
+
+    private fun cancelPendingAutoMove(countElapsed: Boolean) {
+        autoMoveScheduleGeneration++
+        pendingAutoMoveRunnable?.let { autoMoveHandler.removeCallbacks(it) }
+        val startedAt = pendingAutoMoveStartedAtMs
+        if (countElapsed && startedAt != null && pendingAutoMovePlannedDelayMs > 0L) {
+            val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+            delayBudgetManager?.recordWaitedMs(elapsed)
+        }
+        pendingAutoMoveRunnable = null
+        pendingAutoMoveStartedAtMs = null
+        pendingAutoMovePlannedDelayMs = 0L
+        pendingAutoMoveFen = null
+        updateBudgetStatus()
+    }
+
+    private fun updateBudgetStatus() {
+        if (!::budgetStatusView.isInitialized) return
+        val manager = delayBudgetManager
+        if (!autoMoveEnabled || manager == null) {
+            budgetStatusView.text = "Time budget ${formatClock(timeBudgetSeconds * 1_000L)} • Auto Move OFF"
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val pendingElapsed = pendingAutoMoveStartedAtMs
+            ?.let { (now - it).coerceAtLeast(0L) } ?: 0L
+        val state = manager.snapshot(pendingElapsed)
+        val waitRemaining = (pendingAutoMovePlannedDelayMs - pendingElapsed).coerceAtLeast(0L)
+        val decision = manager.lastDecision()
+        val allocationText = decision?.let { " • Alokasi ${formatClock(it.delayMs)}" }.orEmpty()
+        val waitingText = if (pendingAutoMoveStartedAtMs != null && pendingAutoMovePlannedDelayMs > 0L) {
+            " • Menunggu ${formatClock(waitRemaining)}"
+        } else {
+            ""
+        }
+        budgetStatusView.text =
+            "Budget ${formatClock(state.totalBudgetMs)} • Terpakai ${formatClock(state.consumedBudgetMs)} • Sisa ${formatClock(state.remainingBudgetMs)}\n" +
+                "${state.phase.displayName} • Estimasi ${state.estimatedRemainingMoves} langkah$allocationText$waitingText"
+    }
+
+    private fun formatClock(milliseconds: Long): String {
+        val seconds = milliseconds.coerceAtLeast(0L) / 1_000L
+        return String.format(java.util.Locale.US, "%02d:%02d", seconds / 60L, seconds % 60L)
+    }
+
+    private fun formatDelay(milliseconds: Long): String {
+        val seconds = (milliseconds.coerceAtLeast(0L) + 999L) / 1_000L
+        return if (seconds < 60L) "$seconds detik" else "${seconds / 60L} menit ${seconds % 60L} detik"
+    }
+
     private fun showFairPlayNotice() {
         val prefs = getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
         if (prefs.getBoolean("live_analysis_notice_acknowledged", false)) return
         android.app.AlertDialog.Builder(this)
             .setTitle("Peringatan Fair Play")
-            .setMessage("ChessPilot membaca posisi papan Chess.com dan menampilkan analisis Stockfish. Bantuan engine dalam pertandingan melawan manusia dapat melanggar aturan Fair Play Chess.com dan berisiko menyebabkan sanksi akun. Pahami aturan dan konsekuensinya sebelum melanjutkan.")
+            .setMessage("ChessPilot membaca posisi papan Chess.com, menganalisisnya dengan Stockfish, dan jika Auto Move diaktifkan akan mengirim langkah ke papan secara otomatis. Bantuan engine saat bermain dapat melanggar aturan Fair Play Chess.com dan berisiko menyebabkan sanksi akun. ChessPilot tidak bertanggung jawab atas konsekuensi penggunaan fitur ini; pengguna tetap bertanggung jawab memahami dan mematuhi aturan sebelum melanjutkan.")
             .setCancelable(false)
             .setPositiveButton("Saya mengerti") { dialog, _ ->
                 prefs.edit().putBoolean("live_analysis_notice_acknowledged", true).apply()
@@ -230,6 +591,8 @@ class ChessComActivity : ComponentActivity() {
 
     override fun onDestroy() {
         generation++
+        cancelPendingAutoMove(countElapsed = false)
+        autoMoveHandler.removeCallbacksAndMessages(null)
         if (::engine.isInitialized) engine.close()
         if (::webView.isInitialized) {
             webView.stopLoading()
@@ -243,7 +606,21 @@ class ChessComActivity : ComponentActivity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private data class BudgetOption(val label: String, val seconds: Int)
+
     private companion object {
+        private val TIME_BUDGET_OPTIONS = listOf(
+            BudgetOption("0 menit", 0),
+            BudgetOption("30 detik", 30),
+            BudgetOption("1 menit", 60),
+            BudgetOption("3 menit", 180),
+            BudgetOption("5 menit", 300),
+            BudgetOption("10 menit", 600),
+            BudgetOption("15 menit", 900),
+            BudgetOption("20 menit", 1_200),
+            BudgetOption("30 menit", 1_800)
+        )
+
         private const val BOARD_MONITOR_SCRIPT = """
 (function () {
   if (window.__chessPilotMonitorInstalled) return;
@@ -361,6 +738,105 @@ class ChessComActivity : ComponentActivity() {
     document.documentElement.appendChild(svg);
     return svg;
   }
+
+  let autoMoveEnabled = false;
+  let autoMoveInProgress = false;
+  let selectedSide = 'white';
+  window.ChessPilotAutomation = {
+    setSide(value) {
+      selectedSide = value === 'white' || value === 'black' || value === 'ignore' ? value : 'white';
+    },
+    setEnabled(value) {
+      autoMoveEnabled = !!value;
+      if (!autoMoveEnabled) autoMoveInProgress = false;
+    },
+    play(expectedFen, from, to, promotion) {
+      if (!autoMoveEnabled || autoMoveInProgress) return;
+      if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to)) {
+        notify('Auto Move gagal: koordinat langkah tidak valid.');
+        return;
+      }
+      if (promotion) {
+        notify('Auto Move dilewati: promosi bidak belum didukung.');
+        return;
+      }
+      const board = boardElement();
+      const state = board && stateFor(board);
+      if (!board || !state || !state.metadataComplete || state.fen !== expectedFen) {
+        notify('Auto Move dibatalkan: posisi papan berubah atau FEN tidak lengkap.');
+        return;
+      }
+      const turn = state.fen.split(/\s+/)[1];
+      const selectedTurn = selectedSide === 'white' ? 'w' : selectedSide === 'black' ? 'b' : null;
+      if (selectedTurn !== null && turn !== selectedTurn) {
+        notify('Auto Move dilewati: bukan giliran warna yang dipilih.');
+        return;
+      }
+      const rect = board.getBoundingClientRect();
+      if (rect.width < 100 || rect.height < 100) {
+        notify('Auto Move gagal: ukuran papan tidak valid.');
+        return;
+      }
+      const flipped = board.classList.contains('flipped');
+      const point = (square) => {
+        let file = square.charCodeAt(0) - 97;
+        let rank = Number(square[1]) - 1;
+        if (flipped) { file = 7 - file; rank = 7 - rank; }
+        const cell = rect.width / 8;
+        return {x: rect.left + (file + 0.5) * cell, y: rect.top + (7 - rank + 0.5) * cell};
+      };
+      const start = point(from), end = point(to);
+      const targetAt = (p) => {
+        try {
+          const inner = board.shadowRoot && board.shadowRoot.elementFromPoint(p.x, p.y);
+          return inner || document.elementFromPoint(p.x, p.y) || board;
+        } catch (_) { return board; }
+      };
+      const startTarget = targetAt(start), endTarget = targetAt(end);
+      const pointerEvent = (name, p, buttons) => new PointerEvent(name, {
+        bubbles: true, cancelable: true, composed: true, pointerId: 1,
+        pointerType: 'mouse', isPrimary: true, clientX: p.x, clientY: p.y,
+        button: 0, buttons
+      });
+      const mouseEvent = (name, p, buttons) => new MouseEvent(name, {
+        bubbles: true, cancelable: true, composed: true,
+        clientX: p.x, clientY: p.y, button: 0, buttons
+      });
+      const sendPointer = () => {
+        startTarget.dispatchEvent(pointerEvent('pointerdown', start, 1));
+        document.dispatchEvent(pointerEvent('pointermove', end, 1));
+        endTarget.dispatchEvent(pointerEvent('pointerup', end, 0));
+      };
+      const sendMouse = () => {
+        startTarget.dispatchEvent(mouseEvent('mousedown', start, 1));
+        document.dispatchEvent(mouseEvent('mousemove', end, 1));
+        endTarget.dispatchEvent(mouseEvent('mouseup', end, 0));
+        endTarget.dispatchEvent(mouseEvent('click', end, 0));
+      };
+      autoMoveInProgress = true;
+      const finish = (success) => {
+        autoMoveInProgress = false;
+        if (success) {
+          if (window.ChessPilotOverlay) window.ChessPilotOverlay.clear();
+          notify('Auto Move berhasil • ' + from + ' → ' + to);
+        } else {
+          notify('Auto Move gagal: papan tidak menerima input otomatis; langkah belum terkonfirmasi.');
+        }
+      };
+      sendPointer();
+      setTimeout(() => {
+        if (!autoMoveEnabled) { autoMoveInProgress = false; return; }
+        const afterPointer = stateFor(boardElement());
+        if (afterPointer && afterPointer.fen !== expectedFen) { finish(true); return; }
+        sendMouse();
+        setTimeout(() => {
+          if (!autoMoveEnabled) { autoMoveInProgress = false; return; }
+          const afterMouse = stateFor(boardElement());
+          finish(!!afterMouse && afterMouse.fen !== expectedFen);
+        }, 500);
+      }, 350);
+    }
+  };
 
   window.ChessPilotOverlay = {
     draw(from,to) {
