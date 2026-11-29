@@ -23,6 +23,8 @@ class ChessComActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var status: TextView
     private lateinit var engine: StockfishEngine
+    private lateinit var autoMoveButton: Button
+    private var autoMoveEnabled = false
     private var lastPositionKey = ""
     private var pendingPositionKey = ""
     private var generation = 0
@@ -32,6 +34,8 @@ class ChessComActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         engine = StockfishEngine(this)
+        val prefs = getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
+        autoMoveEnabled = prefs.getBoolean("auto_move_enabled", false)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -48,6 +52,16 @@ class ChessComActivity : ComponentActivity() {
             setTextColor(Color.WHITE)
             setTypeface(null, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        autoMoveButton = Button(this).apply {
+            text = if (autoMoveEnabled) "Auto Move: ON" else "Auto Move: OFF"
+            contentDescription = "Toggle Auto Move"
+            setTextColor(Color.WHITE)
+            backgroundTintList = android.content.res.ColorStateList.valueOf(
+                if (autoMoveEnabled) Color.rgb(25, 135, 84) else Color.rgb(75, 85, 99)
+            )
+            setOnClickListener { setAutoMoveEnabled(!autoMoveEnabled) }
+        }
+        header.addView(autoMoveButton)
         header.addView(Button(this).apply {
             text = "Analisis FEN"
             setOnClickListener { startActivity(Intent(this@ChessComActivity, MainActivity::class.java)) }
@@ -62,7 +76,7 @@ class ChessComActivity : ComponentActivity() {
         }
         root.addView(status)
         root.addView(TextView(this).apply {
-            text = "PERINGATAN FAIR PLAY: bantuan engine saat pertandingan melawan manusia dapat melanggar aturan Chess.com dan berisiko menyebabkan sanksi akun. Pahami aturan sebelum menggunakan fitur ini."
+            text = "PERINGATAN: Auto Move mengirim langkah engine ke papan secara otomatis. Penggunaan bantuan engine saat bermain dapat melanggar aturan Chess.com dan berisiko menyebabkan sanksi akun. ChessPilot tidak bertanggung jawab atas konsekuensi penggunaan fitur ini; pengguna tetap bertanggung jawab memahami dan mematuhi aturan."
             textSize = 11f
             setTextColor(Color.rgb(255, 213, 138))
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -112,6 +126,10 @@ class ChessComActivity : ComponentActivity() {
                 if (host == "chess.com" || host.endsWith(".chess.com")) {
                     status.text = "Chess.com • DOM monitor aktif"
                     view.evaluateJavascript(BOARD_MONITOR_SCRIPT.replace("__CP_TOKEN__", bridgeToken), null)
+                    view.evaluateJavascript(
+                        "window.ChessPilotAutomation && window.ChessPilotAutomation.setEnabled($autoMoveEnabled)",
+                        null
+                    )
                 }
             }
         }
@@ -137,6 +155,14 @@ class ChessComActivity : ComponentActivity() {
             if (token != bridgeToken) return
             runOnUiThread {
                 if (!isFinishing && !isDestroyed && lastPositionKey.isBlank()) status.text = message
+            }
+        }
+
+        @JavascriptInterface
+        fun onAutomationStatus(message: String, token: String) {
+            if (token != bridgeToken) return
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) status.text = message
             }
         }
     }
@@ -187,6 +213,20 @@ class ChessComActivity : ComponentActivity() {
                                 " → " + move.substring(2, 4) + " • depth " +
                                 (result.analysis.depth?.toString() ?: "—") + " • " +
                                 (result.analysis.score ?: "—")
+                            if (autoMoveEnabled) {
+                                if (!metadataComplete) {
+                                    status.text = "Auto Move dilewati: FEN tidak lengkap; gunakan langkah manual."
+                                } else if (move.length > 4) {
+                                    status.text = "Auto Move dilewati: promosi bidak perlu dipilih manual."
+                                } else {
+                                    val expectedFen = JSONObject.quote(fen)
+                                    webView.evaluateJavascript(
+                                        "window.ChessPilotAutomation && window.ChessPilotAutomation.play(" +
+                                            expectedFen + "," + from + "," + to + ",null)",
+                                        null
+                                    )
+                                }
+                            }
                         } else status.text = "Tidak ada langkah legal."
                     }
                 }
@@ -203,12 +243,35 @@ class ChessComActivity : ComponentActivity() {
         )
     }
 
+    private fun setAutoMoveEnabled(enabled: Boolean) {
+        autoMoveEnabled = enabled
+        getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
+            .edit()
+            .putBoolean("auto_move_enabled", enabled)
+            .apply()
+        autoMoveButton.text = if (enabled) "Auto Move: ON" else "Auto Move: OFF"
+        autoMoveButton.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            if (enabled) Color.rgb(25, 135, 84) else Color.rgb(75, 85, 99)
+        )
+        status.text = if (enabled) {
+            "Auto Move aktif • hanya posisi dengan FEN lengkap yang akan dijalankan"
+        } else {
+            "Auto Move nonaktif • analisis dan panah tetap tersedia"
+        }
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "window.ChessPilotAutomation && window.ChessPilotAutomation.setEnabled($enabled)",
+                null
+            )
+        }
+    }
+
     private fun showFairPlayNotice() {
         val prefs = getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
         if (prefs.getBoolean("live_analysis_notice_acknowledged", false)) return
         android.app.AlertDialog.Builder(this)
             .setTitle("Peringatan Fair Play")
-            .setMessage("ChessPilot membaca posisi papan Chess.com dan menampilkan analisis Stockfish. Bantuan engine dalam pertandingan melawan manusia dapat melanggar aturan Fair Play Chess.com dan berisiko menyebabkan sanksi akun. Pahami aturan dan konsekuensinya sebelum melanjutkan.")
+            .setMessage("ChessPilot membaca posisi papan Chess.com, menganalisisnya dengan Stockfish, dan jika Auto Move diaktifkan akan mengirim langkah ke papan secara otomatis. Bantuan engine saat bermain dapat melanggar aturan Fair Play Chess.com dan berisiko menyebabkan sanksi akun. ChessPilot tidak bertanggung jawab atas konsekuensi penggunaan fitur ini; pengguna tetap bertanggung jawab memahami dan mematuhi aturan sebelum melanjutkan.")
             .setCancelable(false)
             .setPositiveButton("Saya mengerti") { dialog, _ ->
                 prefs.edit().putBoolean("live_analysis_notice_acknowledged", true).apply()
@@ -361,6 +424,101 @@ class ChessComActivity : ComponentActivity() {
     document.documentElement.appendChild(svg);
     return svg;
   }
+
+  let autoMoveEnabled = false;
+  let autoMoveInProgress = false;
+  window.ChessPilotAutomation = {
+    setEnabled(value) {
+      autoMoveEnabled = !!value;
+      if (!autoMoveEnabled) autoMoveInProgress = false;
+    },
+    play(expectedFen, from, to, promotion) {
+      if (!autoMoveEnabled || autoMoveInProgress) return;
+      if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to)) {
+        notify('Auto Move gagal: koordinat langkah tidak valid.');
+        return;
+      }
+      if (promotion) {
+        notify('Auto Move dilewati: promosi bidak belum didukung.');
+        return;
+      }
+      const board = boardElement();
+      const state = board && stateFor(board);
+      if (!board || !state || !state.metadataComplete || state.fen !== expectedFen) {
+        notify('Auto Move dibatalkan: posisi papan berubah atau FEN tidak lengkap.');
+        return;
+      }
+      const turn = state.fen.split(/\\s+/)[1];
+      const playerSide = board.classList.contains('flipped') ? 'b' : 'w';
+      if (turn !== playerSide) {
+        notify('Auto Move dilewati: bukan giliran sisi pemain.');
+        return;
+      }
+      const rect = board.getBoundingClientRect();
+      if (rect.width < 100 || rect.height < 100) {
+        notify('Auto Move gagal: ukuran papan tidak valid.');
+        return;
+      }
+      const flipped = board.classList.contains('flipped');
+      const point = (square) => {
+        let file = square.charCodeAt(0) - 97;
+        let rank = Number(square[1]) - 1;
+        if (flipped) { file = 7 - file; rank = 7 - rank; }
+        const cell = rect.width / 8;
+        return {x: rect.left + (file + 0.5) * cell, y: rect.top + (7 - rank + 0.5) * cell};
+      };
+      const start = point(from), end = point(to);
+      const targetAt = (p) => {
+        try {
+          const inner = board.shadowRoot && board.shadowRoot.elementFromPoint(p.x, p.y);
+          return inner || document.elementFromPoint(p.x, p.y) || board;
+        } catch (_) { return board; }
+      };
+      const startTarget = targetAt(start), endTarget = targetAt(end);
+      const pointerEvent = (name, p, buttons) => new PointerEvent(name, {
+        bubbles: true, cancelable: true, composed: true, pointerId: 1,
+        pointerType: 'mouse', isPrimary: true, clientX: p.x, clientY: p.y,
+        button: 0, buttons
+      });
+      const mouseEvent = (name, p, buttons) => new MouseEvent(name, {
+        bubbles: true, cancelable: true, composed: true,
+        clientX: p.x, clientY: p.y, button: 0, buttons
+      });
+      const sendPointer = () => {
+        startTarget.dispatchEvent(pointerEvent('pointerdown', start, 1));
+        document.dispatchEvent(pointerEvent('pointermove', end, 1));
+        endTarget.dispatchEvent(pointerEvent('pointerup', end, 0));
+      };
+      const sendMouse = () => {
+        startTarget.dispatchEvent(mouseEvent('mousedown', start, 1));
+        document.dispatchEvent(mouseEvent('mousemove', end, 1));
+        endTarget.dispatchEvent(mouseEvent('mouseup', end, 0));
+        endTarget.dispatchEvent(mouseEvent('click', end, 0));
+      };
+      autoMoveInProgress = true;
+      const finish = (success) => {
+        autoMoveInProgress = false;
+        if (success) {
+          if (window.ChessPilotOverlay) window.ChessPilotOverlay.clear();
+          notify('Auto Move berhasil • ' + from + ' → ' + to);
+        } else {
+          notify('Auto Move gagal: papan tidak menerima input otomatis; langkah belum terkonfirmasi.');
+        }
+      };
+      sendPointer();
+      setTimeout(() => {
+        if (!autoMoveEnabled) { autoMoveInProgress = false; return; }
+        const afterPointer = stateFor(boardElement());
+        if (afterPointer && afterPointer.fen !== expectedFen) { finish(true); return; }
+        sendMouse();
+        setTimeout(() => {
+          if (!autoMoveEnabled) { autoMoveInProgress = false; return; }
+          const afterMouse = stateFor(boardElement());
+          finish(!!afterMouse && afterMouse.fen !== expectedFen);
+        }, 500);
+      }, 350);
+    }
+  };
 
   window.ChessPilotOverlay = {
     draw(from,to) {
