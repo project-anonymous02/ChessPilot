@@ -35,6 +35,7 @@ class ChessComActivity : ComponentActivity() {
     private lateinit var autoMoveButton: Button
     private lateinit var sideSpinner: Spinner
     private lateinit var timeBudgetSpinner: Spinner
+    private lateinit var budgetStatusView: TextView
     private val autoMoveHandler = Handler(Looper.getMainLooper())
     private var autoMoveEnabled = false
     private var selectedSide = AutoMoveSide.WHITE
@@ -47,6 +48,14 @@ class ChessComActivity : ComponentActivity() {
     private var latestBoardFen: String? = null
     private var latestBoardPayload: String? = null
     private var autoMoveScheduleGeneration = 0L
+    private val budgetUiRunnable = object : Runnable {
+        override fun run() {
+            updateBudgetStatus()
+            if (autoMoveEnabled && !isFinishing && !isDestroyed) {
+                autoMoveHandler.postDelayed(this, 1_000L)
+            }
+        }
+    }
     private var lastPositionKey = ""
     private var pendingPositionKey = ""
     private var generation = 0
@@ -144,6 +153,7 @@ class ChessComActivity : ComponentActivity() {
                 generation++
                 cancelPendingAutoMove(countElapsed = true)
                 delayBudgetManager = if (autoMoveEnabled) newDelayBudgetManager() else null
+                updateBudgetStatus()
                 latestBoardFen = null
                 latestBoardPayload = null
                 lastPositionKey = ""
@@ -297,7 +307,14 @@ class ChessComActivity : ComponentActivity() {
         }
         panel.addView(selectorRow("Kamu di bidak mana?", sideSpinner))
         panel.addView(selectorRow("Total time budget", timeBudgetSpinner))
+        budgetStatusView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.rgb(190, 205, 218))
+            setPadding(dp(4), dp(4), dp(4), dp(6))
+        }
+        panel.addView(budgetStatusView)
         root.addView(panel)
+        updateBudgetStatus()
 
         sideSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
@@ -319,6 +336,7 @@ class ChessComActivity : ComponentActivity() {
                 timeBudgetSeconds = option.seconds
                 prefs.edit().putInt("auto_move_budget_seconds", timeBudgetSeconds).apply()
                 delayBudgetManager = if (autoMoveEnabled) newDelayBudgetManager() else null
+                updateBudgetStatus()
                 status.text = "Time budget diubah: ${option.label}."
                 if (autoMoveEnabled) reanalyzeLatestPosition()
             }
@@ -341,6 +359,9 @@ class ChessComActivity : ComponentActivity() {
         cancelPendingAutoMove(countElapsed = true)
         autoMoveEnabled = enabled
         delayBudgetManager = if (enabled) newDelayBudgetManager() else null
+        autoMoveHandler.removeCallbacks(budgetUiRunnable)
+        if (enabled) autoMoveHandler.post(budgetUiRunnable)
+        updateBudgetStatus()
         getSharedPreferences("chesspilot_preferences", MODE_PRIVATE)
             .edit().putBoolean("auto_move_enabled", enabled).apply()
         autoMoveButton.text = if (enabled) "Auto Move: ON" else "Auto Move: OFF"
@@ -379,7 +400,7 @@ class ChessComActivity : ComponentActivity() {
     private fun scheduleAutoMove(fen: String, move: String) {
         cancelPendingAutoMove(countElapsed = true)
         val manager = delayBudgetManager ?: newDelayBudgetManager().also { delayBudgetManager = it }
-        val delayMs = manager.nextDelayMs()
+        val delayMs = manager.nextDelayMs(fen, selectedSide)
 
         val from = move.substring(0, 2)
         val to = move.substring(2, 4)
@@ -392,11 +413,17 @@ class ChessComActivity : ComponentActivity() {
             override fun run() {
                 if (scheduleToken != autoMoveScheduleGeneration) return
                 val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-                if (delayMs > 0L) manager.recordWaitedMs(elapsed.coerceAtMost(delayMs))
+                if (delayMs > 0L && elapsed < delayMs) {
+                    autoMoveHandler.postDelayed(this, delayMs - elapsed)
+                    updateBudgetStatus()
+                    return
+                }
+                if (delayMs > 0L) manager.recordWaitedMs(elapsed)
                 pendingAutoMoveRunnable = null
                 pendingAutoMoveStartedAtMs = null
                 pendingAutoMovePlannedDelayMs = 0L
                 pendingAutoMoveFen = null
+                updateBudgetStatus()
 
                 if (!autoMoveEnabled || isFinishing || isDestroyed) return
                 if (latestBoardFen != fen || !AutoMoveTurnDetector.shouldEngineMove(fen, selectedSide)) {
@@ -422,6 +449,7 @@ class ChessComActivity : ComponentActivity() {
             }
         }
         if (delayMs == 0L) autoMoveHandler.post(runnable) else autoMoveHandler.postDelayed(runnable, delayMs)
+        updateBudgetStatus()
     }
 
     private fun cancelPendingAutoMove(countElapsed: Boolean) {
@@ -429,14 +457,44 @@ class ChessComActivity : ComponentActivity() {
         pendingAutoMoveRunnable?.let { autoMoveHandler.removeCallbacks(it) }
         val startedAt = pendingAutoMoveStartedAtMs
         if (countElapsed && startedAt != null && pendingAutoMovePlannedDelayMs > 0L) {
-            val elapsed = (SystemClock.elapsedRealtime() - startedAt)
-                .coerceAtLeast(0L).coerceAtMost(pendingAutoMovePlannedDelayMs)
+            val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
             delayBudgetManager?.recordWaitedMs(elapsed)
         }
         pendingAutoMoveRunnable = null
         pendingAutoMoveStartedAtMs = null
         pendingAutoMovePlannedDelayMs = 0L
         pendingAutoMoveFen = null
+        updateBudgetStatus()
+    }
+
+    private fun updateBudgetStatus() {
+        if (!::budgetStatusView.isInitialized) return
+        val manager = delayBudgetManager
+        if (!autoMoveEnabled || manager == null) {
+            budgetStatusView.text = "Time budget ${formatClock(timeBudgetSeconds * 1_000L)} • Auto Move OFF"
+            return
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val pendingElapsed = pendingAutoMoveStartedAtMs
+            ?.let { (now - it).coerceAtLeast(0L) } ?: 0L
+        val state = manager.snapshot(pendingElapsed)
+        val waitRemaining = (pendingAutoMovePlannedDelayMs - pendingElapsed).coerceAtLeast(0L)
+        val decision = manager.lastDecision()
+        val allocationText = decision?.let { " • Alokasi ${formatClock(it.delayMs)}" }.orEmpty()
+        val waitingText = if (pendingAutoMoveStartedAtMs != null && pendingAutoMovePlannedDelayMs > 0L) {
+            " • Menunggu ${formatClock(waitRemaining)}"
+        } else {
+            ""
+        }
+        budgetStatusView.text =
+            "Budget ${formatClock(state.totalBudgetMs)} • Terpakai ${formatClock(state.consumedBudgetMs)} • Sisa ${formatClock(state.remainingBudgetMs)}\n" +
+                "${state.phase.displayName} • Estimasi ${state.estimatedRemainingMoves} langkah$allocationText$waitingText"
+    }
+
+    private fun formatClock(milliseconds: Long): String {
+        val seconds = milliseconds.coerceAtLeast(0L) / 1_000L
+        return String.format(java.util.Locale.US, "%02d:%02d", seconds / 60L, seconds % 60L)
     }
 
     private fun formatDelay(milliseconds: Long): String {
