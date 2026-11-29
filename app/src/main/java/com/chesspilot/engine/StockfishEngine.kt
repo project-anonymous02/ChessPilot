@@ -42,15 +42,21 @@ class StockfishEngine(context: Context) : Closeable {
     @Volatile private var closed = false
 
     fun analyze(fen: String, depth: Int = 12, callback: (EngineResult) -> Unit) {
-        enqueue(fen, depth, validate = true, callback)
+        enqueue(fen, depth, movetimeMs = null, validate = true, callback)
+    }
+
+    /** Analyze one position with a UCI movetime limit instead of a fixed depth. */
+    fun analyzeForTime(fen: String, movetimeMs: Long, callback: (EngineResult) -> Unit) {
+        require(movetimeMs in 1L..120_000L) { "Waktu pencarian harus 1–120000 ms." }
+        enqueue(fen, depth = 12, movetimeMs = movetimeMs, validate = true, callback)
     }
 
     /** Use only when the caller has already validated this exact FEN. */
     fun analyzeValidated(fen: String, depth: Int = 12, callback: (EngineResult) -> Unit) {
-        enqueue(fen, depth, validate = false, callback)
+        enqueue(fen, depth, movetimeMs = null, validate = false, callback)
     }
 
-    private fun enqueue(fen: String, depth: Int, validate: Boolean, callback: (EngineResult) -> Unit) {
+    private fun enqueue(fen: String, depth: Int, movetimeMs: Long?, validate: Boolean, callback: (EngineResult) -> Unit) {
         require(depth in 1..20) { "Depth harus berada di antara 1 dan 20." }
         synchronized(requestLock) {
             if (closed) return
@@ -63,13 +69,13 @@ class StockfishEngine(context: Context) : Closeable {
             // executor between accepting the request and queueing its task.
             executor.execute {
                 if (closed || requestId != requestGeneration.get()) return@execute
-                val result = runAnalysis(fen, depth, requestId, validate)
+                val result = runAnalysis(fen, depth, movetimeMs, requestId, validate)
                 if (!closed && requestId == requestGeneration.get()) callback(result)
             }
         }
     }
 
-    private fun runAnalysis(fen: String, depth: Int, requestId: Long, validate: Boolean): EngineResult {
+    private fun runAnalysis(fen: String, depth: Int, movetimeMs: Long?, requestId: Long, validate: Boolean): EngineResult {
         if (closed) return EngineResult.Failure("Engine sudah ditutup.")
         if (validate) {
             when (val validation = ChessRulesValidator.inspect(fen)) {
@@ -89,7 +95,8 @@ class StockfishEngine(context: Context) : Closeable {
                 }
                 sendCommand("position fen $fen")
                 searching = true
-                sendCommand("go depth $depth")
+                if (movetimeMs != null) sendCommand("go movetime $movetimeMs")
+                else sendCommand("go depth $depth")
             }
 
             var latestDepth: Int? = null
