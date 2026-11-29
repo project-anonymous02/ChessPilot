@@ -448,7 +448,7 @@ class ChessComActivity : ComponentActivity() {
         notify('Auto Move dibatalkan: posisi papan berubah atau FEN tidak lengkap.');
         return;
       }
-      const turn = state.fen.split(/\\s+/)[1];
+      const turn = state.fen.split(/\s+/)[1];
       const playerSide = board.classList.contains('flipped') ? 'b' : 'w';
       if (turn !== playerSide) {
         notify('Auto Move dilewati: bukan giliran sisi pemain.');
