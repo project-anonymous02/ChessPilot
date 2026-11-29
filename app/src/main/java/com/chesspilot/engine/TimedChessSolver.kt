@@ -36,6 +36,9 @@ class TimedChessSolver(
 
     fun start(fen: String, totalBudgetMs: Long) {
         stop()
+        board = null
+        budget = null
+        lastMove = null
         val validation = ChessRulesValidator.inspect(fen)
         if (validation is ChessRulesResult.Invalid) {
             publish(fen, "FEN tidak valid: " + validation.reason, true)
@@ -80,6 +83,7 @@ class TimedChessSolver(
 
     fun stop() {
         generation.incrementAndGet()
+        budget?.pause()
         engine.stop()
         active = false
         paused = false
@@ -126,6 +130,10 @@ class TimedChessSolver(
                 is EngineResult.Failure -> finish(currentFen, "Analisis berhenti: " + result.reason)
                 is EngineResult.Success -> {
                     if (board !== currentBoard || currentBoard.fen != currentFen) return@analyzeForTime
+                    if (currentBudget.remainingTimeMs() <= 0L) {
+                        finish(currentFen, "Waktu sesi habis sebelum langkah berikutnya dapat diterapkan.")
+                        return@analyzeForTime
+                    }
                     val move = result.analysis.bestMoveUci.lowercase()
                     val legalNow = currentBoard.legalMoves().any { it.toString().lowercase() == move }
                     if (!legalNow || move == "(none)") {

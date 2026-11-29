@@ -38,7 +38,7 @@ class TimeBudgetManagerTest {
     @Test
     fun completedPliesIncreaseTheNextAllocation() {
         var now = 0L
-        val manager = TimeBudgetManager(600_000L, expectedPlies = 10, clock = { now })
+        val manager = TimeBudgetManager(100_000L, expectedPlies = 10, clock = { now })
         val first = manager.nextSearchBudgetMs(20)
         manager.recordCompletedPly()
         val second = manager.nextSearchBudgetMs(20)
