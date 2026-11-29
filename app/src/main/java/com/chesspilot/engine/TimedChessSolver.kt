@@ -175,6 +175,7 @@ class TimedChessSolver(
     }
 
     private fun finish(fen: String, detail: String) {
+        budget?.pause()
         active = false
         paused = false
         publish(fen, detail, true)

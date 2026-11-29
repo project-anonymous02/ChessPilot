@@ -43,7 +43,9 @@ class TimedSolverActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         solver = TimedChessSolver(this) { update ->
-            runOnUiThread { renderUpdate(update) }
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) renderUpdate(update)
+            }
         }
         buildUi()
         handler.post(timerTick)
